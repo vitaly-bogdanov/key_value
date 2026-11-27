@@ -3,6 +3,9 @@
 run-server:
 	go run cmd/server/main.go
 
+run-client:
+	go run cmd/client/main.go
+
 test:
 ifeq ($(filter %_test.go,$(MAKECMDGOALS)),)
 	go test -v -race ./internal/... ./tests/...
