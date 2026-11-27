@@ -19,11 +19,11 @@ func (h *HTTPResponseHandler) JSONResponse(
 	responseBody any,
 	statusCode int,
 ) {
-	h.rw.WriteHeader(statusCode)
 	h.rw.Header().Set("Content-Type", "application/json")
+	h.rw.WriteHeader(statusCode)
 	if err := json.NewEncoder(h.rw).Encode(responseBody); err != nil {
-		h.rw.WriteHeader(http.StatusInternalServerError)
-		h.rw.Write([]byte(err.Error()))
+		// Заголовки уже отправлены — дописываем текст ошибки в тело.
+		_, _ = h.rw.Write([]byte(err.Error()))
 	}
 }
 
@@ -32,7 +32,7 @@ func (h *HTTPResponseHandler) ErrorResponse(
 	statusCode int,
 	errorMessage string,
 ) {
-	h.rw.WriteHeader(statusCode)
 	h.rw.Header().Set("Content-Type", "application/json")
-	h.rw.Write([]byte(errorMessage))
+	h.rw.WriteHeader(statusCode)
+	_, _ = h.rw.Write([]byte(errorMessage))
 }

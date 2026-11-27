@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 
 type app struct {
 	base    string
+	dir     string
 	store   *storage.Store
 	journal *journal.Journal
 	http    *httptest.Server
@@ -44,10 +46,12 @@ func newApp(t *testing.T, maxSize int, dir string) *app {
 	kv := storage.NewStore(maxSize)
 	commandLog := journal.NewJournal()
 	store := metrics.NewMetricsMiddleware(logger.NewLoggerMiddleware(kv))
-	valuesRepository := values_repository.NewValuesRepository(
-		protocol.NewProtocol(store),
-		commandLog,
-	)
+	proto := protocol.NewProtocol(store)
+	if err := restoreFromJournal(proto, commandLog); err != nil {
+		t.Fatalf("journal restore: %v", err)
+	}
+
+	valuesRepository := values_repository.NewValuesRepository(proto, commandLog)
 	handler := values_transport.NewValuesHttpHandler(values_service.NewValuesService(valuesRepository))
 	httpServer := server.NewServer()
 	httpServer.RegisterRoutes(handler.Router())
@@ -55,12 +59,36 @@ func newApp(t *testing.T, maxSize int, dir string) *app {
 
 	application := &app{
 		base:    httpTest.URL,
+		dir:     dir,
 		store:   kv,
 		journal: commandLog,
 		http:    httpTest,
 	}
 	t.Cleanup(func() { application.stop(t) })
 	return application
+}
+
+// restoreFromJournal проигрывает WAL поверх снимка и очищает журнал.
+func restoreFromJournal(proto *protocol.Protocol, commandLog *journal.Journal) error {
+	cmds, err := commandLog.Load()
+	if err != nil {
+		return err
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+
+	restored := make([]protocol.Command, 0, len(cmds))
+	for _, cmd := range cmds {
+		restored = append(restored, protocol.Command{
+			Op:    protocol.Operation(cmd.Op),
+			Key:   cmd.Key,
+			Value: cmd.Value,
+			TTL:   cmd.TTL,
+		})
+	}
+	proto.RestoreOnBoot(restored)
+	return commandLog.Truncate()
 }
 
 // stop закрывает HTTP-сервер, store и journal; повторный вызов безопасен.
@@ -74,6 +102,8 @@ func (a *app) stop(t *testing.T) {
 	a.http.Close()
 	if err := a.store.Close(); err != nil {
 		t.Errorf("store close: %v", err)
+	} else if err := a.journal.Truncate(); err != nil {
+		t.Errorf("journal truncate: %v", err)
 	}
 	if err := a.journal.Close(); err != nil {
 		t.Errorf("journal close: %v", err)
@@ -173,7 +203,7 @@ func TestValuesCommands(t *testing.T) {
 	}
 
 	status, _, raw = application.post(t, protocol.Get, "user", "1", 60)
-	if status != http.StatusInternalServerError {
+	if status != http.StatusNotFound {
 		t.Fatalf("GET old key %d %s", status, raw)
 	}
 
@@ -228,7 +258,7 @@ func TestValuesRejectsBadRequest(t *testing.T) {
 	}
 }
 
-func TestValuesStoreErrorSkipsJournal(t *testing.T) {
+func TestValuesStoreErrorKeepsJournal(t *testing.T) {
 	application := newApp(t, 1000, "")
 
 	status, _, raw := application.post(t, protocol.Set, "n", "x", 60)
@@ -237,7 +267,7 @@ func TestValuesStoreErrorSkipsJournal(t *testing.T) {
 	}
 
 	status, _, raw = application.post(t, protocol.Incr, "n", "x", 60)
-	if status != http.StatusInternalServerError {
+	if status != http.StatusBadRequest {
 		t.Fatalf("INCR %d %s", status, raw)
 	}
 
@@ -245,7 +275,7 @@ func TestValuesStoreErrorSkipsJournal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("journal: %v", err)
 	}
-	if len(cmds) != 1 || cmds[0].Op != "SET" {
+	if len(cmds) != 2 || cmds[0].Op != "SET" || cmds[1].Op != "INCR" {
 		t.Fatalf("journal ops %+v", cmds)
 	}
 }
@@ -264,6 +294,37 @@ func TestValuesSurvivesRestart(t *testing.T) {
 	status, body, raw := again.post(t, protocol.Get, "user", "1", 60)
 	if status != http.StatusOK || body.Value != "1" {
 		t.Fatalf("GET after restart %d %s", status, raw)
+	}
+}
+
+func TestValuesSurvivesJournalReplay(t *testing.T) {
+	dir := t.TempDir()
+	application := newApp(t, 1000, dir)
+
+	status, _, raw := application.post(t, protocol.Set, "user", "42", 60)
+	if status != http.StatusOK {
+		t.Fatalf("SET %d %s", status, raw)
+	}
+
+	journalPath := filepath.Join(dir, "journal.json")
+	journalBytes, err := os.ReadFile(journalPath)
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
+	application.stop(t)
+
+	// Краш без снимка: оставляем только WAL.
+	if err := os.Remove(filepath.Join(dir, "storage.json")); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove snapshot: %v", err)
+	}
+	if err := os.WriteFile(journalPath, journalBytes, 0o644); err != nil {
+		t.Fatalf("restore journal file: %v", err)
+	}
+
+	again := newApp(t, 1000, dir)
+	status, body, raw := again.post(t, protocol.Get, "user", "42", 60)
+	if status != http.StatusOK || body.Value != "42" {
+		t.Fatalf("GET after journal replay %d %s", status, raw)
 	}
 }
 
@@ -286,7 +347,7 @@ func TestValuesEvictsLeastRecentlyUsed(t *testing.T) {
 	}
 
 	status, _, raw = application.post(t, protocol.Get, "b", "b", 60)
-	if status != http.StatusInternalServerError {
+	if status != http.StatusNotFound {
 		t.Fatalf("GET b %d %s", status, raw)
 	}
 	status, body, raw := application.post(t, protocol.Get, "a", "a", 60)

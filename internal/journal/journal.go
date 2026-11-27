@@ -75,7 +75,21 @@ func (j *Journal) Load() ([]Command, error) {
 	return cmds, nil
 }
 
+// Truncate очищает файл журнала после успешного снимка или восстановления.
+func (j *Journal) Truncate() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	if err := j.fd.Truncate(0); err != nil {
+		return err
+	}
+	_, err := j.fd.Seek(0, io.SeekStart)
+	return err
+}
+
 // Close закрывает файловый дескриптор журнала.
 func (j *Journal) Close() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	return j.fd.Close()
 }

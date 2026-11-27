@@ -8,9 +8,9 @@ import (
 )
 
 type Config struct {
-	Host            string
-	Port            string
-	ShutdownTimeout time.Duration `envconfig:"SHUTDOWN_TIMEOUT"`
+	Host            string        `default:""`
+	Port            string        `default:"8080"`
+	ShutdownTimeout time.Duration `envconfig:"SHUTDOWN_TIMEOUT" default:"10s"`
 }
 
 // NewConfig читает HTTP_* из окружения (хост, порт, таймаут shutdown); при ошибке паникует.

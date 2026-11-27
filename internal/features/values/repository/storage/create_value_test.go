@@ -181,7 +181,7 @@ func TestCreateValueConvertsTTL(t *testing.T) {
 	}
 }
 
-func TestCreateValueDispatchErrorSkipsJournal(t *testing.T) {
+func TestCreateValueDispatchErrorKeepsJournal(t *testing.T) {
 	store := &stubStore{err: errors.New("store full")}
 	repo, j := newRepo(t, store)
 
@@ -194,8 +194,8 @@ func TestCreateValueDispatchErrorSkipsJournal(t *testing.T) {
 	if loadErr != nil {
 		t.Fatalf("load: %v", loadErr)
 	}
-	if len(cmds) != 0 {
-		t.Fatalf("expected empty journal, got %+v", cmds)
+	if len(cmds) != 1 || cmds[0].Op != "SET" {
+		t.Fatalf("expected journal SET before failed apply, got %+v", cmds)
 	}
 }
 
@@ -209,6 +209,9 @@ func TestCreateValueAppendError(t *testing.T) {
 	_, err := repo.CreateValue(context.Background(), protocol.Set, "user", "1", 60)
 	if err == nil {
 		t.Fatal("expected append error")
+	}
+	if store.gotKey != "" {
+		t.Fatalf("store must not be mutated when journal append fails, got key %q", store.gotKey)
 	}
 }
 

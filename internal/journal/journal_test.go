@@ -95,6 +95,36 @@ func TestLoadStopsOnBadLine(t *testing.T) {
 	}
 }
 
+func TestTruncate(t *testing.T) {
+	j := openJournal(t)
+
+	if err := j.Append("SET", "a", "1", time.Second); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if err := j.Truncate(); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	cmds, err := j.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(cmds) != 0 {
+		t.Fatalf("expected empty journal after truncate, got %+v", cmds)
+	}
+
+	if err := j.Append("SET", "b", "2", time.Second); err != nil {
+		t.Fatalf("append after truncate: %v", err)
+	}
+	cmds, err = j.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(cmds) != 1 || cmds[0].Key != "b" {
+		t.Fatalf("expected only b, got %+v", cmds)
+	}
+}
+
 func TestNewJournalUsesFilePath(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "journal.json")
 	t.Setenv("JOURNAL_FILE_PATH", path)

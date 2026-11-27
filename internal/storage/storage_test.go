@@ -151,6 +151,25 @@ func TestDelete(t *testing.T) {
 			t.Errorf("expected empty string, got %s", got)
 		}
 	})
+
+	t.Run("ExpiredKeyNotFound", func(t *testing.T) {
+		t.Parallel()
+		store := NewStore(1)
+		store.data = map[string]TTLEntry{
+			"a": {value: "stale", expiresAt: time.Now().Add(-time.Second)},
+		}
+
+		value, err := store.Delete("a")
+		if !errors.Is(err, KeyNotFoundError) {
+			t.Fatalf("expected Key Not Found, got %v", err)
+		}
+		if value != "" {
+			t.Fatalf("expected empty value, got %q", value)
+		}
+		if _, ok := store.data["a"]; ok {
+			t.Fatal("expired key should be purged")
+		}
+	})
 }
 
 func TestKeys(t *testing.T) {
@@ -180,6 +199,20 @@ func TestKeys(t *testing.T) {
 
 		if len(got) != 0 {
 			t.Errorf("expected empty array, got %v", got)
+		}
+	})
+
+	t.Run("SkipsExpiredKeys", func(t *testing.T) {
+		t.Parallel()
+		store := NewStore(3)
+		store.data = map[string]TTLEntry{
+			"live":    {value: "1", expiresAt: time.Now().Add(time.Minute)},
+			"expired": {value: "2", expiresAt: time.Now().Add(-time.Second)},
+		}
+
+		got := store.Keys()
+		if !reflect.DeepEqual(got, []string{"live"}) {
+			t.Fatalf("expected [live], got %v", got)
 		}
 	})
 }
@@ -240,6 +273,21 @@ func TestExists(t *testing.T) {
 
 		if got {
 			t.Errorf("expected false, got true")
+		}
+	})
+
+	t.Run("ExpiredReturnsFalse", func(t *testing.T) {
+		t.Parallel()
+		store := NewStore(1)
+		store.data = map[string]TTLEntry{
+			"a": {value: "stale", expiresAt: time.Now().Add(-time.Second)},
+		}
+
+		if store.Exists("a") {
+			t.Fatal("expected false for expired key")
+		}
+		if _, ok := store.data["a"]; ok {
+			t.Fatal("expired key should be purged")
 		}
 	})
 }

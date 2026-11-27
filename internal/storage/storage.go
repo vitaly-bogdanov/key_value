@@ -128,6 +128,7 @@ func (s *Store) Set(key string, value string, ttl time.Duration) (string, error)
 }
 
 // Get возвращает значение по key и обновляет LRU; просроченный или отсутствующий ключ — ошибка.
+// Просроченная запись удаляется лениво.
 func (s *Store) Get(key string) (string, error) {
 	if key == "" {
 		return "", KeyEmptyError
@@ -144,6 +145,8 @@ func (s *Store) Get(key string) (string, error) {
 	}
 
 	if expiredAt(entry.expiresAt, now) {
+		s.detach(key)
+		delete(s.data, key)
 		return "", KeyNotFoundError
 	}
 
@@ -152,6 +155,7 @@ func (s *Store) Get(key string) (string, error) {
 }
 
 // Delete удаляет key из мапы и LRU и возвращает прежнее значение.
+// Просроченный ключ считается отсутствующим и вычищается.
 func (s *Store) Delete(key string) (string, error) {
 	if key == "" {
 		return "", KeyEmptyError
@@ -166,27 +170,46 @@ func (s *Store) Delete(key string) (string, error) {
 		return "", KeyNotFoundError
 	}
 
+	if expiredAt(entry.expiresAt, time.Now()) {
+		s.detach(key)
+		delete(s.data, key)
+		return "", KeyNotFoundError
+	}
+
 	s.detach(key)
 	delete(s.data, key)
 	return entry.value, nil
 }
 
-// Exists сообщает, есть ли key в мапе (без проверки TTL и без touch LRU).
+// Exists сообщает, есть ли живой (не просроченный) key; без touch LRU.
+// Просроченная запись удаляется лениво.
 func (s *Store) Exists(key string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	_, ok := s.data[key]
-	return ok
+	entry, ok := s.data[key]
+	if !ok {
+		return false
+	}
+	if expiredAt(entry.expiresAt, time.Now()) {
+		s.detach(key)
+		delete(s.data, key)
+		return false
+	}
+	return true
 }
 
-// Keys возвращает отсортированный список ключей, включая ещё не вычищенные просроченные.
+// Keys возвращает отсортированный список живых (не просроченных) ключей.
 func (s *Store) Keys() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	now := time.Now()
 	keys := make([]string, 0, len(s.data))
-	for key := range s.data {
+	for key, entry := range s.data {
+		if expiredAt(entry.expiresAt, now) {
+			continue
+		}
 		keys = append(keys, key)
 	}
 
@@ -218,6 +241,11 @@ func (s *Store) Rename(oldKey string, newKey string) (string, error) {
 
 	entry, ok := s.data[oldKey]
 	if !ok {
+		return "", KeyNotFoundError
+	}
+	if expiredAt(entry.expiresAt, time.Now()) {
+		s.detach(oldKey)
+		delete(s.data, oldKey)
 		return "", KeyNotFoundError
 	}
 

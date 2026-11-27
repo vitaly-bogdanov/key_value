@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/vitaly-bogdanov/key_value/internal/protocol"
+	"github.com/vitaly-bogdanov/key_value/internal/storage"
 )
 
 type stubValuesService struct {
@@ -131,7 +132,7 @@ func TestCreateValue(t *testing.T) {
 		t.Parallel()
 
 		svc := &stubValuesService{}
-		handler := NewUserHttpHandler(svc)
+		handler := NewValuesHttpHandler(svc)
 		rec, req := postValue(`{"op":"SET","value":"1","ttl":60}`)
 
 		handler.CreateValue(rec, req)
@@ -195,6 +196,34 @@ func TestCreateValue(t *testing.T) {
 		}
 		if !svc.called {
 			t.Fatal("service was not called")
+		}
+	})
+
+	t.Run("NotFound", func(t *testing.T) {
+		t.Parallel()
+
+		svc := &stubValuesService{err: storage.KeyNotFoundError}
+		handler := NewValuesHttpHandler(svc)
+		rec, req := postValue(`{"op":"GET","key":"missing","value":"-","ttl":60}`)
+
+		handler.CreateValue(rec, req)
+
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected status %d, got %d", http.StatusNotFound, rec.Code)
+		}
+	})
+
+	t.Run("InvalidValue", func(t *testing.T) {
+		t.Parallel()
+
+		svc := &stubValuesService{err: storage.InvalidValueError}
+		handler := NewValuesHttpHandler(svc)
+		rec, req := postValue(`{"op":"INCR","key":"a","value":"1","ttl":60}`)
+
+		handler.CreateValue(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected status %d, got %d", http.StatusBadRequest, rec.Code)
 		}
 	})
 }

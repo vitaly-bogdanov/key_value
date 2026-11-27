@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -20,6 +21,7 @@ type Storer interface {
 
 type MetricsMiddleware struct {
 	inner Storer
+	mu    sync.Mutex
 
 	setCalls        int
 	setMisses       int
@@ -70,14 +72,15 @@ func (m *MetricsMiddleware) Get(key string) (string, error) {
 
 	value, err := m.inner.Get(key)
 
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if err != nil {
 		m.getMisses++
 	}
 
 	m.getCalls++
-
-	duration := time.Since(start)
-	m.totalGetLatency += duration
+	m.totalGetLatency += time.Since(start)
 
 	return value, err
 }
@@ -88,14 +91,15 @@ func (m *MetricsMiddleware) Set(key string, value string, ttl time.Duration) (st
 
 	value, err := m.inner.Set(key, value, ttl)
 
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if err != nil {
 		m.setMisses++
 	}
 
 	m.setCalls++
-
-	duration := time.Since(start)
-	m.totalSetLatency += duration
+	m.totalSetLatency += time.Since(start)
 
 	return value, err
 }
@@ -106,14 +110,15 @@ func (m *MetricsMiddleware) Delete(key string) (string, error) {
 
 	value, err := m.inner.Delete(key)
 
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if err != nil {
 		m.deleteMisses++
 	}
 
 	m.deleteCalls++
-
-	duration := time.Since(start)
-	m.totalDeleteLatency += duration
+	m.totalDeleteLatency += time.Since(start)
 
 	return value, err
 }
@@ -122,14 +127,15 @@ func (m *MetricsMiddleware) Delete(key string) (string, error) {
 func (m *MetricsMiddleware) Len() int {
 	start := time.Now()
 
-	len := m.inner.Len()
+	length := m.inner.Len()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
 	m.lenCalls++
+	m.totalLenLatency += time.Since(start)
 
-	duration := time.Since(start)
-	m.totalLenLatency += duration
-
-	return len
+	return length
 }
 
 // Keys учитывает вызов и длительность получения списка ключей.
@@ -137,10 +143,12 @@ func (m *MetricsMiddleware) Keys() []string {
 	start := time.Now()
 
 	keys := m.inner.Keys()
-	m.keysCalls++
 
-	duration := time.Since(start)
-	m.totalKeysLatency += duration
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.keysCalls++
+	m.totalKeysLatency += time.Since(start)
 
 	return keys
 }
@@ -150,10 +158,12 @@ func (m *MetricsMiddleware) Clear() {
 	start := time.Now()
 
 	m.inner.Clear()
-	m.clearCalls++
 
-	duration := time.Since(start)
-	m.totalClearLatency += duration
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.clearCalls++
+	m.totalClearLatency += time.Since(start)
 }
 
 // Rename учитывает вызов, ошибку как miss и длительность переименования.
@@ -162,14 +172,15 @@ func (m *MetricsMiddleware) Rename(oldKey string, newKey string) (string, error)
 
 	value, err := m.inner.Rename(oldKey, newKey)
 
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if err != nil {
 		m.renameMisses++
 	}
 
 	m.renameCalls++
-
-	duration := time.Since(start)
-	m.totalRenameLatency += duration
+	m.totalRenameLatency += time.Since(start)
 
 	return value, err
 }
@@ -180,14 +191,15 @@ func (m *MetricsMiddleware) Incr(key string) (int, error) {
 
 	value, err := m.inner.Incr(key)
 
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if err != nil {
 		m.incrMisses++
 	}
 
 	m.incrCalls++
-
-	duration := time.Since(start)
-	m.totalIncrLatency += duration
+	m.totalIncrLatency += time.Since(start)
 
 	return value, err
 }
@@ -198,14 +210,15 @@ func (m *MetricsMiddleware) Decr(key string) (int, error) {
 
 	value, err := m.inner.Decr(key)
 
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if err != nil {
 		m.decrMisses++
 	}
 
 	m.decrCalls++
-
-	duration := time.Since(start)
-	m.totalDecrLatency += duration
+	m.totalDecrLatency += time.Since(start)
 
 	return value, err
 }
@@ -215,20 +228,25 @@ func (m *MetricsMiddleware) Exists(key string) bool {
 	start := time.Now()
 
 	exists := m.inner.Exists(key)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if !exists {
 		m.existsMisses++
 	}
 
 	m.existsCalls++
-
-	duration := time.Since(start)
-	m.totalExistsLatency += duration
+	m.totalExistsLatency += time.Since(start)
 
 	return exists
 }
 
 // Reports возвращает сводку счётчиков и средних латентностей по операциям.
 func (m *MetricsMiddleware) Reports() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	var avgGetLatency time.Duration
 	if m.getCalls > 0 {
 		avgGetLatency = m.totalGetLatency / time.Duration(m.getCalls)

@@ -7,8 +7,9 @@ import (
 	"github.com/vitaly-bogdanov/key_value/internal/protocol"
 )
 
-// CreateValue выполняет команду через протокол; мутации дополнительно пишутся в журнал.
-// Ошибка Dispatch не дописывает журнал; ttl задаётся в секундах.
+// CreateValue выполняет команду через протокол; мутации сначала пишутся в журнал (WAL),
+// затем применяются к store. Ошибка Append не меняет store; ошибка Dispatch оставляет
+// запись в журнале (at-least-once при RestoreOnBoot). ttl задаётся в секундах.
 func (r *ValuesRepository) CreateValue(
 	ctx context.Context,
 	op protocol.Operation,
@@ -16,16 +17,15 @@ func (r *ValuesRepository) CreateValue(
 	value string,
 	ttl int,
 ) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	cmd := protocol.Command{
 		Op:    op,
 		Key:   key,
 		Value: value,
 		TTL:   time.Duration(ttl) * time.Second,
-	}
-
-	stored, err := r.protocol.Dispatch(ctx, cmd)
-	if err != nil {
-		return nil, err
 	}
 
 	switch op {
@@ -35,5 +35,5 @@ func (r *ValuesRepository) CreateValue(
 		}
 	}
 
-	return stored, nil
+	return r.protocol.Dispatch(ctx, cmd)
 }

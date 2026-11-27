@@ -14,9 +14,15 @@ type HTTPServer struct {
 	config *Config
 }
 
-// NewServer создаёт HTTP-сервер с роутером chi и конфигом из окружения.
-func NewServer() *HTTPServer {
-	config := NewConfig()
+// NewServer создаёт HTTP-сервер с роутером chi.
+// Без аргументов конфиг читается из окружения; иначе используется переданный Config.
+func NewServer(configs ...Config) *HTTPServer {
+	var config Config
+	if len(configs) > 0 {
+		config = configs[0]
+	} else {
+		config = NewConfig()
+	}
 
 	return &HTTPServer{
 		mux:    chi.NewRouter(),
