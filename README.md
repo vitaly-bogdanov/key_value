@@ -1,39 +1,52 @@
 # Key-Value store
 
-In-memory HTTP JSON key-value store with TTL, LRU eviction, periodic snapshots and a write-ahead journal.
+In-memory TCP key-value store with TTL, LRU eviction, periodic snapshots and a write-ahead journal.
 
 ## Run
 
 ```bash
 cp .env.example .env   # при необходимости поправьте пути
-make run-server        # слушает HTTP_HOST:HTTP_PORT (по умолчанию :8080)
+make run-server        # слушает TCP_HOST:TCP_PORT (по умолчанию :6379)
 ```
 
 Сервер загружает `.env` при старте (`godotenv`). Нужные переменные — в `.env.example`.
 
-Клиент:
+Клиент шлёт одну строку команды и печатает ответ:
 
 ```bash
-go run ./cmd/client --op SET --key user --value 1 --ttl 60
-go run ./cmd/client --op GET --key user --value - --ttl 60
+go run ./cmd/client set -ttl 60 user 1
+go run ./cmd/client get user
 ```
 
-## API
+## Protocol
 
-`POST /values` с JSON:
+Одно TCP-соединение, одна команда на строку. Ключ и значение — одно слово без пробелов. Ответ — одна строка: `OK ...` или `ERR ...`.
 
-```json
-{"op":"SET","key":"user","value":"1","ttl":60}
+```text
+SET user 1 60
+OK 1
+GET user
+OK 1
+EXISTS user
+OK true
+INCR user
+OK 2
+DECR user
+OK 1
+KEYS
+OK user
+RENAME user account
+OK 1
+DELETE account
+OK 1
+SUBSCRIBE user
+OK
+MSG user SET 1
 ```
 
-Поддерживаемые `op`: `SET`, `GET`, `DELETE`, `INCR`, `DECR`, `EXISTS`, `RENAME`, `KEYS`.
+Команды: `SET`, `GET`, `DELETE`, `INCR`, `DECR`, `EXISTS`, `RENAME`, `KEYS`, `SUBSCRIBE`, `UNSUBSCRIBE`.
 
-| Ситуация | HTTP |
-|----------|------|
-| успех | 200 |
-| ошибка валидации / невалидное значение | 400 |
-| ключ не найден | 404 |
-| прочие ошибки | 500 |
+`SUBSCRIBE` оставляет соединение открытым. Когда ключ меняют с другого соединения, сервер сам пишет строку `MSG <ключ> <операция> <значение>`. `RENAME` шлёт сообщение подписчикам старого и нового ключа. Истечение TTL и вытеснение LRU приходят как `MSG <ключ> EXPIRE <значение>`.
 
 ## Persistence
 

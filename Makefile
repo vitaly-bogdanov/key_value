@@ -8,7 +8,7 @@ run-client:
 
 test:
 ifeq ($(filter %_test.go,$(MAKECMDGOALS)),)
-	go test -v -race ./internal/... ./tests/...
+	go test -v -race ./...
 else
 	@:
 endif

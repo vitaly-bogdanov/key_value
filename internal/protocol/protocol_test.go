@@ -440,3 +440,106 @@ func TestRestoreOnBoot(t *testing.T) {
 		}
 	})
 }
+
+func TestParse(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		line    string
+		want    Command
+		wantErr bool
+	}{
+		{line: "SET user 1 60", want: Command{Op: Set, Key: "user", Value: "1", TTL: 60 * time.Second}},
+		{line: "set user 1 60", want: Command{Op: Set, Key: "user", Value: "1", TTL: 60 * time.Second}},
+		{line: "GET user", want: Command{Op: Get, Key: "user"}},
+		{line: "DELETE user", want: Command{Op: Delete, Key: "user"}},
+		{line: "EXISTS user", want: Command{Op: Exists, Key: "user"}},
+		{line: "INCR user", want: Command{Op: Incr, Key: "user"}},
+		{line: "DECR user", want: Command{Op: Decr, Key: "user"}},
+		{line: "RENAME user account", want: Command{Op: Rename, Key: "user", Value: "account"}},
+		{line: "KEYS", want: Command{Op: Keys}},
+		{line: "SUBSCRIBE user", want: Command{Op: Subscribe, Key: "user"}},
+		{line: "UNSUBSCRIBE user", want: Command{Op: Unsubscribe, Key: "user"}},
+		{line: "   ", wantErr: true},
+		{line: "SUBSCRIBE", wantErr: true},
+		{line: "SET user 1", wantErr: true},
+		{line: "SET user 1 0", wantErr: true},
+		{line: "SET user 1 -5", wantErr: true},
+		{line: "GET", wantErr: true},
+		{line: "KEYS user", wantErr: true},
+		{line: "NOPE user", wantErr: true},
+		{line: "CLEAR", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.line, func(t *testing.T) {
+			t.Parallel()
+			got, err := Parse(tt.line)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %+v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFormatRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	cmds := []Command{
+		{Op: Set, Key: "user", Value: "1", TTL: 60 * time.Second},
+		{Op: Get, Key: "user"},
+		{Op: Rename, Key: "user", Value: "account"},
+		{Op: Keys},
+	}
+	for _, cmd := range cmds {
+		got, err := Parse(Format(cmd))
+		if err != nil {
+			t.Fatalf("parse %s: %v", Format(cmd), err)
+		}
+		if got != cmd {
+			t.Fatalf("got %+v, want %+v", got, cmd)
+		}
+	}
+}
+
+func TestFormatReply(t *testing.T) {
+	t.Parallel()
+
+	if got := FormatOK("1"); got != "OK 1" {
+		t.Fatalf("string: %s", got)
+	}
+	if got := FormatOK(""); got != "OK" {
+		t.Fatalf("empty: %s", got)
+	}
+	if got := FormatOK(true); got != "OK true" {
+		t.Fatalf("bool: %s", got)
+	}
+	if got := FormatOK(false); got != "OK false" {
+		t.Fatalf("bool: %s", got)
+	}
+	if got := FormatOK(2); got != "OK 2" {
+		t.Fatalf("int: %s", got)
+	}
+	if got := FormatOK([]string{"a", "user"}); got != "OK a user" {
+		t.Fatalf("keys: %s", got)
+	}
+	if got := FormatOK([]string{}); got != "OK" {
+		t.Fatalf("empty keys: %s", got)
+	}
+	if got := FormatErr(errSample{}); got != "ERR boom" {
+		t.Fatalf("err: %s", got)
+	}
+}
+
+type errSample struct{}
+
+func (errSample) Error() string { return "boom" }

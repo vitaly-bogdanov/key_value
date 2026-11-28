@@ -1,23 +1,18 @@
 package tests
 
 import (
-	"net/http"
+	"strings"
 	"testing"
-
-	"github.com/vitaly-bogdanov/key_value/internal/protocol"
 )
 
 func TestValuesStoreErrorKeepsJournal(t *testing.T) {
 	application := newApp(t, 1000, "")
 
-	status, _, raw := application.post(t, protocol.Set, "n", "x", 60)
-	if status != http.StatusOK {
-		t.Fatalf("SET %d %s", status, raw)
+	if raw := application.command(t, "SET n x 60"); raw != "OK x" {
+		t.Fatalf("SET %s", raw)
 	}
-
-	status, _, raw = application.post(t, protocol.Incr, "n", "x", 60)
-	if status != http.StatusBadRequest {
-		t.Fatalf("INCR %d %s", status, raw)
+	if raw := application.command(t, "INCR n"); !strings.Contains(raw, "Invalid value") {
+		t.Fatalf("INCR %s", raw)
 	}
 
 	cmds, err := application.journal.Load()

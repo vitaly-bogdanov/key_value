@@ -1,40 +1,28 @@
 package tests
 
-import (
-	"net/http"
-	"testing"
-
-	"github.com/vitaly-bogdanov/key_value/internal/protocol"
-)
+import "testing"
 
 func TestValuesEvictsLeastRecentlyUsed(t *testing.T) {
 	application := newApp(t, 2, "")
 
 	for _, key := range []string{"a", "b"} {
-		status, _, raw := application.post(t, protocol.Set, key, key, 60)
-		if status != http.StatusOK {
-			t.Fatalf("SET %s %d %s", key, status, raw)
+		if raw := application.command(t, "SET "+key+" "+key+" 60"); raw != "OK "+key {
+			t.Fatalf("SET %s %s", key, raw)
 		}
 	}
-	status, _, raw := application.post(t, protocol.Get, "a", "a", 60)
-	if status != http.StatusOK {
-		t.Fatalf("GET a %d %s", status, raw)
+	if raw := application.command(t, "GET a"); raw != "OK a" {
+		t.Fatalf("GET a %s", raw)
 	}
-	status, _, raw = application.post(t, protocol.Set, "c", "c", 60)
-	if status != http.StatusOK {
-		t.Fatalf("SET c %d %s", status, raw)
+	if raw := application.command(t, "SET c c 60"); raw != "OK c" {
+		t.Fatalf("SET c %s", raw)
 	}
-
-	status, _, raw = application.post(t, protocol.Get, "b", "b", 60)
-	if status != http.StatusNotFound {
-		t.Fatalf("GET b %d %s", status, raw)
+	if raw := application.command(t, "GET b"); raw != "ERR Key Not Found" {
+		t.Fatalf("GET b %s", raw)
 	}
-	status, body, raw := application.post(t, protocol.Get, "a", "a", 60)
-	if status != http.StatusOK || body.Value != "a" {
-		t.Fatalf("GET a %d %s", status, raw)
+	if raw := application.command(t, "GET a"); raw != "OK a" {
+		t.Fatalf("GET a %s", raw)
 	}
-	status, body, raw = application.post(t, protocol.Get, "c", "c", 60)
-	if status != http.StatusOK || body.Value != "c" {
-		t.Fatalf("GET c %d %s", status, raw)
+	if raw := application.command(t, "GET c"); raw != "OK c" {
+		t.Fatalf("GET c %s", raw)
 	}
 }

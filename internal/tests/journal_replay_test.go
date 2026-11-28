@@ -1,21 +1,17 @@
 package tests
 
 import (
-	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/vitaly-bogdanov/key_value/internal/protocol"
 )
 
 func TestValuesSurvivesJournalReplay(t *testing.T) {
 	dir := t.TempDir()
 	application := newApp(t, 1000, dir)
 
-	status, _, raw := application.post(t, protocol.Set, "user", "42", 60)
-	if status != http.StatusOK {
-		t.Fatalf("SET %d %s", status, raw)
+	if raw := application.command(t, "SET user 42 60"); raw != "OK 42" {
+		t.Fatalf("SET %s", raw)
 	}
 
 	journalPath := filepath.Join(dir, "journal.json")
@@ -34,8 +30,7 @@ func TestValuesSurvivesJournalReplay(t *testing.T) {
 	}
 
 	again := newApp(t, 1000, dir)
-	status, body, raw := again.post(t, protocol.Get, "user", "42", 60)
-	if status != http.StatusOK || body.Value != "42" {
-		t.Fatalf("GET after journal replay %d %s", status, raw)
+	if raw := again.command(t, "GET user"); raw != "OK 42" {
+		t.Fatalf("GET after journal replay %s", raw)
 	}
 }

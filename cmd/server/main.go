@@ -9,21 +9,24 @@ import (
 	"github.com/joho/godotenv"
 	values_repository "github.com/vitaly-bogdanov/key_value/internal/features/values/repository/storage"
 	values_service "github.com/vitaly-bogdanov/key_value/internal/features/values/service"
-	values_transport_http "github.com/vitaly-bogdanov/key_value/internal/features/values/transport/http"
+	values_tcp "github.com/vitaly-bogdanov/key_value/internal/features/values/transport/tcp"
 	"github.com/vitaly-bogdanov/key_value/internal/journal"
 	"github.com/vitaly-bogdanov/key_value/internal/logger"
 	"github.com/vitaly-bogdanov/key_value/internal/metrics"
 	"github.com/vitaly-bogdanov/key_value/internal/protocol"
+	"github.com/vitaly-bogdanov/key_value/internal/pubsub"
 	"github.com/vitaly-bogdanov/key_value/internal/server"
 	"github.com/vitaly-bogdanov/key_value/internal/storage"
 )
 
-// main собирает хранилище, middleware, журнал и HTTP API, затем слушает до SIGINT/SIGTERM.
+// main собирает хранилище, middleware, журнал и TCP-сервер, затем слушает до SIGINT/SIGTERM.
 func main() {
 	// Отсутствующий .env не ошибка — переменные могут быть заданы в окружении.
 	_ = godotenv.Load()
 
 	kv := storage.NewStore(1000)
+	hub := pubsub.New()
+	kv.Observe(hub.Publish)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -44,12 +47,11 @@ func main() {
 		log.Fatalf("journal restore: %v", err)
 	}
 
-	valuesRepository := values_repository.NewValuesRepository(proto, commandLog)
+	valuesRepository := values_repository.NewValuesRepository(proto, commandLog, hub)
 	valuesService := values_service.NewValuesService(valuesRepository)
-	valuesHttpHandler := values_transport_http.NewValuesHttpHandler(valuesService)
+	session := values_tcp.NewSession(valuesService, hub)
 
-	srv := server.NewServer()
-	srv.RegisterRoutes(valuesHttpHandler.Router())
+	srv := server.NewServer(session.Reply)
 
 	runErr := srv.Run(ctx)
 	if err := kv.Close(); err != nil {

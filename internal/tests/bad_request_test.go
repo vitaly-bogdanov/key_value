@@ -1,27 +1,20 @@
 package tests
 
 import (
-	"net/http"
+	"strings"
 	"testing"
-
-	"github.com/vitaly-bogdanov/key_value/internal/protocol"
 )
 
 func TestValuesRejectsBadRequest(t *testing.T) {
 	application := newApp(t, 1000, "")
 
-	status, _, raw := application.post(t, protocol.Clear, "user", "1", 60)
-	if status != http.StatusBadRequest {
-		t.Fatalf("CLEAR %d %s", status, raw)
+	if raw := application.command(t, "CLEAR"); !strings.HasPrefix(raw, "ERR ") {
+		t.Fatalf("CLEAR %s", raw)
 	}
-
-	status, _, raw = application.post(t, "NOPE", "user", "1", 60)
-	if status != http.StatusBadRequest {
-		t.Fatalf("unknown op %d %s", status, raw)
+	if raw := application.command(t, "NOPE user"); !strings.Contains(raw, "unknown command") {
+		t.Fatalf("unknown op %s", raw)
 	}
-
-	status, _, raw = application.post(t, protocol.Set, "user", "1", 0)
-	if status != http.StatusBadRequest {
-		t.Fatalf("ttl %d %s", status, raw)
+	if raw := application.command(t, "SET user 1 0"); !strings.Contains(raw, "ttl") {
+		t.Fatalf("ttl %s", raw)
 	}
 }

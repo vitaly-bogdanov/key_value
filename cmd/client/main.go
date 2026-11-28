@@ -1,13 +1,12 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
+	"bufio"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -16,7 +15,7 @@ import (
 )
 
 const usageText = `Использование:
-  client [-addr URL] <команда> [аргументы]
+  client [-addr host:port] <команда> [аргументы]
 
 Команды:
   set [-ttl секунды] <ключ> <значение>
@@ -27,17 +26,13 @@ const usageText = `Использование:
   decr <ключ>
   rename <ключ> <новый ключ>
   keys
+  subscribe <ключ>
+  unsubscribe <ключ>
 
--addr по умолчанию http://127.0.0.1:8080
+-addr по умолчанию 127.0.0.1:6379
 -ttl по умолчанию 60, задаётся только у set
+subscribe читает сообщения, пока сервер не закроет соединение
 `
-
-type request struct {
-	Op    protocol.Operation `json:"op"`
-	Key   string             `json:"key"`
-	Value string             `json:"value"`
-	TTL   int                `json:"ttl"`
-}
 
 type usageError struct {
 	msg string
@@ -61,11 +56,11 @@ func main() {
 	}
 }
 
-// run разбирает флаги и команду, шлёт POST /values и печатает value в out.
+// run разбирает флаги и команду, шлёт одну строку на TCP-сервер и печатает ответ.
 func run(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("client", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	addr := fs.String("addr", "http://127.0.0.1:8080", "адрес сервера")
+	addr := fs.String("addr", "127.0.0.1:6379", "адрес сервера")
 	if err := fs.Parse(args); err != nil {
 		return usageError{msg: usageText}
 	}
@@ -77,110 +72,131 @@ func run(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if cmd.Op == protocol.Subscribe {
+		return listen(*addr, protocol.Format(cmd), out)
+	}
 
-	raw, err := post(strings.TrimRight(*addr, "/")+"/values", cmd)
+	payload, err := exchange(*addr, protocol.Format(cmd))
 	if err != nil {
 		return err
 	}
-	return printValue(out, raw)
+	return printValue(out, cmd.Op, payload)
 }
 
-// parse превращает имя команды и аргументы в тело HTTP-запроса.
-func parse(name string, args []string) (request, error) {
+// parse превращает имя команды и аргументы в команду текстового протокола.
+func parse(name string, args []string) (protocol.Command, error) {
 	switch strings.ToLower(name) {
 	case "set":
 		return parseSet(args)
 	case "rename":
 		if len(args) != 2 {
-			return request{}, usageError{msg: "rename: нужны <ключ> и <новый ключ>\n" + usageText}
+			return protocol.Command{}, usageError{msg: "rename: нужны <ключ> и <новый ключ>\n" + usageText}
 		}
-		return request{Op: protocol.Rename, Key: args[0], Value: args[1], TTL: 60}, nil
+		return protocol.Command{Op: protocol.Rename, Key: args[0], Value: args[1]}, nil
 	case "keys":
 		if len(args) != 0 {
-			return request{}, usageError{msg: "keys: аргументы не нужны\n" + usageText}
+			return protocol.Command{}, usageError{msg: "keys: аргументы не нужны\n" + usageText}
 		}
-		return request{Op: protocol.Keys, Key: "-", Value: "-", TTL: 60}, nil
-	case "get", "delete", "exists", "incr", "decr":
+		return protocol.Command{Op: protocol.Keys}, nil
+	case "get", "delete", "exists", "incr", "decr", "subscribe", "unsubscribe":
 		if len(args) != 1 {
-			return request{}, usageError{msg: name + ": нужен <ключ>\n" + usageText}
+			return protocol.Command{}, usageError{msg: name + ": нужен <ключ>\n" + usageText}
 		}
-		return request{Op: protocol.Operation(strings.ToUpper(name)), Key: args[0], Value: "-", TTL: 60}, nil
+		return protocol.Command{Op: protocol.Operation(strings.ToUpper(name)), Key: args[0]}, nil
 	default:
-		return request{}, usageError{msg: "неизвестная команда: " + name + "\n" + usageText}
+		return protocol.Command{}, usageError{msg: "неизвестная команда: " + name + "\n" + usageText}
 	}
 }
 
 // parseSet разбирает set [-ttl N] <ключ> <значение>.
-func parseSet(args []string) (request, error) {
+func parseSet(args []string) (protocol.Command, error) {
 	fs := flag.NewFlagSet("set", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	ttl := fs.Int("ttl", 60, "время жизни в секундах")
 	if err := fs.Parse(args); err != nil {
-		return request{}, usageError{msg: usageText}
+		return protocol.Command{}, usageError{msg: usageText}
 	}
 	if fs.NArg() != 2 {
-		return request{}, usageError{msg: "set: нужны <ключ> и <значение>\n" + usageText}
+		return protocol.Command{}, usageError{msg: "set: нужны <ключ> и <значение>\n" + usageText}
 	}
-	return request{Op: protocol.Set, Key: fs.Arg(0), Value: fs.Arg(1), TTL: *ttl}, nil
+	return protocol.Command{
+		Op:    protocol.Set,
+		Key:   fs.Arg(0),
+		Value: fs.Arg(1),
+		TTL:   time.Duration(*ttl) * time.Second,
+	}, nil
 }
 
-// post отправляет cmd как JSON на url и возвращает тело ответа при HTTP 200.
-func post(url string, cmd request) ([]byte, error) {
-	body, err := json.Marshal(cmd)
+// exchange открывает TCP-соединение, пишет одну команду и читает одну строку ответа.
+func exchange(addr, line string) (string, error) {
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
-		return nil, err
+		return "", err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if _, err := fmt.Fprintf(conn, "%s\n", line); err != nil {
+		return "", err
 	}
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
+	reply, err := bufio.NewReader(conn).ReadString('\n')
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	defer resp.Body.Close()
-
-	payload, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
+	reply = strings.TrimRight(reply, "\r\n")
+	if strings.HasPrefix(reply, "ERR ") {
+		return "", errors.New(strings.TrimPrefix(reply, "ERR "))
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(payload)))
+	if reply == "OK" {
+		return "", nil
 	}
-	return payload, nil
+	if !strings.HasPrefix(reply, "OK ") {
+		return "", fmt.Errorf("неожиданный ответ: %s", reply)
+	}
+	return strings.TrimPrefix(reply, "OK "), nil
 }
 
-// printValue извлекает поле value из JSON-ответа и печатает его в удобочитаемом виде.
-func printValue(out io.Writer, raw []byte) error {
-	var body struct {
-		Value json.RawMessage `json:"value"`
-	}
-	if err := json.Unmarshal(raw, &body); err != nil {
-		_, err = fmt.Fprintf(out, "%s\n", raw)
+// listen пишет команду и печатает каждую следующую строку, пока соединение не закроется.
+func listen(addr, line string, out io.Writer) error {
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
 		return err
 	}
+	defer conn.Close()
 
-	var value any
-	if err := json.Unmarshal(body.Value, &value); err != nil {
-		_, err = fmt.Fprintf(out, "%s\n", body.Value)
+	if _, err := fmt.Fprintf(conn, "%s\n", line); err != nil {
 		return err
 	}
+	reader := bufio.NewReader(conn)
+	for {
+		reply, err := reader.ReadString('\n')
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if _, err := fmt.Fprintln(out, strings.TrimRight(reply, "\r\n")); err != nil {
+			return err
+		}
+	}
+}
 
-	switch value := value.(type) {
-	case string:
-		_, err := fmt.Fprintln(out, value)
+// printValue печатает payload ответа. Список ключей выводится по одному на строку.
+func printValue(out io.Writer, op protocol.Operation, payload string) error {
+	if payload == "" {
+		_, err := fmt.Fprintln(out)
 		return err
-	case []any:
-		for _, item := range value {
-			if _, err := fmt.Fprintln(out, item); err != nil {
+	}
+	if op == protocol.Keys {
+		for _, key := range strings.Fields(payload) {
+			if _, err := fmt.Fprintln(out, key); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintln(out, string(encoded))
+	_, err := fmt.Fprintln(out, payload)
 	return err
 }

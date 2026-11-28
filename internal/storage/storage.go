@@ -39,6 +39,7 @@ type Store struct {
 	stop     chan struct{}
 	stopOnce sync.Once
 	snapMu   sync.Mutex
+	onChange func(key, op, value string)
 }
 
 // NewStore создаёт хранилище с LRU-лимитом maxSize, грузит снимок и
@@ -77,6 +78,7 @@ func NewStore(maxSize int) *Store {
 					if expiredAt(entry.expiresAt, now) {
 						store.detach(key)
 						delete(store.data, key)
+						store.emit(key, "EXPIRE", entry.value)
 					}
 				}
 				store.mu.Unlock()
@@ -87,6 +89,20 @@ func NewStore(maxSize int) *Store {
 	store.startSnapshots()
 
 	return store
+}
+
+// Observe регистрирует получателя событий удаления ключа мимо команд клиента:
+// истечение TTL и вытеснение LRU. fn не должен вызывать методы Store.
+func (s *Store) Observe(fn func(key, op, value string)) {
+	s.mu.Lock()
+	s.onChange = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) emit(key, op, value string) {
+	if s.onChange != nil {
+		s.onChange(key, op, value)
+	}
 }
 
 // Close останавливает фоновые горутины и пишет финальный снимок на диск.
@@ -147,6 +163,7 @@ func (s *Store) Get(key string) (string, error) {
 	if expiredAt(entry.expiresAt, now) {
 		s.detach(key)
 		delete(s.data, key)
+		s.emit(key, "EXPIRE", entry.value)
 		return "", KeyNotFoundError
 	}
 
@@ -173,6 +190,7 @@ func (s *Store) Delete(key string) (string, error) {
 	if expiredAt(entry.expiresAt, time.Now()) {
 		s.detach(key)
 		delete(s.data, key)
+		s.emit(key, "EXPIRE", entry.value)
 		return "", KeyNotFoundError
 	}
 
@@ -194,6 +212,7 @@ func (s *Store) Exists(key string) bool {
 	if expiredAt(entry.expiresAt, time.Now()) {
 		s.detach(key)
 		delete(s.data, key)
+		s.emit(key, "EXPIRE", entry.value)
 		return false
 	}
 	return true
@@ -246,6 +265,7 @@ func (s *Store) Rename(oldKey string, newKey string) (string, error) {
 	if expiredAt(entry.expiresAt, time.Now()) {
 		s.detach(oldKey)
 		delete(s.data, oldKey)
+		s.emit(oldKey, "EXPIRE", entry.value)
 		return "", KeyNotFoundError
 	}
 
@@ -298,7 +318,9 @@ func (s *Store) Incr(key string) (int, error) {
 		if !ok {
 			s.makeRoom()
 		} else {
+			old := entry.value
 			s.detach(key)
+			s.emit(key, "EXPIRE", old)
 		}
 		entry = newTTLEntry("", time.Time{})
 	}
@@ -334,7 +356,9 @@ func (s *Store) Decr(key string) (int, error) {
 		if !ok {
 			s.makeRoom()
 		} else {
+			old := entry.value
 			s.detach(key)
+			s.emit(key, "EXPIRE", old)
 		}
 		entry = newTTLEntry("", time.Time{})
 	}

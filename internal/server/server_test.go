@@ -1,215 +1,109 @@
 package server
 
 import (
+	"bufio"
 	"context"
+	"fmt"
 	"net"
-	"net/http"
-	"net/http/httptest"
-	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestRegisterRoutes(t *testing.T) {
-	t.Run("PostReachesHandler", func(t *testing.T) {
-		t.Parallel()
+func TestServerRepliesAndKeepsConnection(t *testing.T) {
+	t.Parallel()
 
-		called := false
-		s := NewServer()
-		s.RegisterRoutes([]Route{
-			{
-				Method: http.MethodPost,
-				Path:   "/values",
-				Handler: func(w http.ResponseWriter, r *http.Request) {
-					called = true
-					w.WriteHeader(http.StatusCreated)
-				},
-			},
-		})
+	srv := NewServer(func(ctx context.Context, line string) string {
+		return "OK " + line
+	}, Config{Host: "127.0.0.1", Port: "0", ShutdownTimeout: time.Second})
 
-		req := httptest.NewRequest(http.MethodPost, "/values", nil)
-		rec := httptest.NewRecorder()
-		s.mux.ServeHTTP(rec, req)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-		if !called {
-			t.Errorf("expected handler to be called")
-		}
-		if rec.Code != http.StatusCreated {
-			t.Errorf("expected status %d, got %d", http.StatusCreated, rec.Code)
-		}
-	})
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Run(ctx) }()
 
-	t.Run("WrongMethod", func(t *testing.T) {
-		t.Parallel()
+	addr := srv.Addr()
+	if addr == "" {
+		t.Fatalf("listen: %v", <-errCh)
+	}
 
-		s := NewServer()
-		s.RegisterRoutes([]Route{
-			{
-				Method:  http.MethodPost,
-				Path:    "/values",
-				Handler: func(w http.ResponseWriter, r *http.Request) {},
-			},
-		})
-
-		req := httptest.NewRequest(http.MethodGet, "/values", nil)
-		rec := httptest.NewRecorder()
-		s.mux.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusMethodNotAllowed {
-			t.Errorf("expected status %d, got %d", http.StatusMethodNotAllowed, rec.Code)
-		}
-	})
-
-	t.Run("UnknownPath", func(t *testing.T) {
-		t.Parallel()
-
-		s := NewServer(Config{})
-		s.RegisterRoutes([]Route{
-			{
-				Method:  http.MethodPost,
-				Path:    "/values",
-				Handler: func(w http.ResponseWriter, r *http.Request) {},
-			},
-		})
-
-		req := httptest.NewRequest(http.MethodGet, "/missing", nil)
-		rec := httptest.NewRecorder()
-		s.mux.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusNotFound {
-			t.Errorf("expected status %d, got %d", http.StatusNotFound, rec.Code)
-		}
-	})
-}
-
-func TestRun(t *testing.T) {
-	t.Run("StopsWhenContextCanceled", func(t *testing.T) {
-		t.Parallel()
-
-		port := freePort(t)
-		s := NewServer(Config{
-			Host:            "127.0.0.1",
-			Port:            port,
-			ShutdownTimeout: time.Second,
-		})
-
-		ctx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- s.Run(ctx)
-		}()
-
-		waitReady(t, "127.0.0.1:"+port)
-		cancel()
-
-		select {
-		case err := <-errCh:
-			if err != nil {
-				t.Errorf("expected nil, got %v", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Errorf("expected Run to return")
-		}
-	})
-
-	t.Run("InvalidPort", func(t *testing.T) {
-		t.Parallel()
-
-		s := NewServer(Config{
-			Host:            "127.0.0.1",
-			Port:            "99999",
-			ShutdownTimeout: time.Second,
-		})
-
-		err := s.Run(context.Background())
-		if err == nil {
-			t.Errorf("expected start error")
-		}
-	})
-
-	t.Run("ShutdownTimeout", func(t *testing.T) {
-		t.Parallel()
-
-		port := freePort(t)
-		release := make(chan struct{})
-		started := make(chan struct{})
-		t.Cleanup(func() {
-			select {
-			case <-release:
-			default:
-				close(release)
-			}
-		})
-
-		s := NewServer(Config{
-			Host:            "127.0.0.1",
-			Port:            port,
-			ShutdownTimeout: 20 * time.Millisecond,
-		})
-		s.RegisterRoutes([]Route{
-			{
-				Method: http.MethodGet,
-				Path:   "/hold",
-				Handler: func(w http.ResponseWriter, r *http.Request) {
-					close(started)
-					<-release
-				},
-			},
-		})
-
-		ctx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- s.Run(ctx)
-		}()
-
-		waitReady(t, "127.0.0.1:"+port)
-		go http.Get("http://127.0.0.1:" + port + "/hold")
-
-		select {
-		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("handler did not start")
-		}
-
-		cancel()
-
-		select {
-		case err := <-errCh:
-			if err == nil {
-				t.Errorf("expected shutdown error")
-			}
-		case <-time.After(2 * time.Second):
-			t.Errorf("expected Run to return")
-		}
-	})
-}
-
-// freePort занимает свободный TCP-порт на 127.0.0.1 и возвращает его номер.
-func freePort(t *testing.T) string {
-	t.Helper()
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	conn, err := net.Dial("tcp", addr)
 	if err != nil {
-		t.Fatalf("listen: %v", err)
+		t.Fatalf("dial: %v", err)
 	}
-	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
-	ln.Close()
-	return port
+	defer conn.Close()
+
+	reader := bufio.NewReader(conn)
+	for _, line := range []string{"SET user 1 60", "GET user"} {
+		if _, err := fmt.Fprintf(conn, "%s\n", line); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		reply, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if strings.TrimRight(reply, "\r\n") != "OK "+line {
+			t.Fatalf("reply %q", reply)
+		}
+	}
 }
 
-// waitReady ждёт, пока addr начнёт принимать TCP-соединения, иначе падает тест.
-func waitReady(t *testing.T, addr string) {
-	t.Helper()
+func TestServerServesTwoClients(t *testing.T) {
+	t.Parallel()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	srv := NewServer(func(ctx context.Context, line string) string {
+		return "OK " + line
+	}, Config{Host: "127.0.0.1", Port: "0", ShutdownTimeout: time.Second})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+
+	addr := srv.Addr()
+	if addr == "" {
+		t.Fatal("listen failed")
 	}
-	t.Fatalf("server did not start on %s", addr)
+
+	reply := func(line string) (string, error) {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			return "", err
+		}
+		defer conn.Close()
+		if _, err := fmt.Fprintf(conn, "%s\n", line); err != nil {
+			return "", err
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		got, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(got, "\r\n"), nil
+	}
+
+	type result struct {
+		line string
+		err  error
+	}
+	done := make(chan result, 2)
+	for _, line := range []string{"a", "b"} {
+		go func() {
+			got, err := reply(line)
+			done <- result{line: got, err: err}
+		}()
+	}
+
+	got := map[string]bool{}
+	for range 2 {
+		res := <-done
+		if res.err != nil {
+			t.Fatalf("client: %v", res.err)
+		}
+		got[res.line] = true
+	}
+	if !got["OK a"] || !got["OK b"] {
+		t.Fatalf("replies %v", got)
+	}
 }

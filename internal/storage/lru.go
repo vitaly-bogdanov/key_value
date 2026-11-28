@@ -31,8 +31,13 @@ func (s *Store) evict() {
 		return
 	}
 	key := elem.Value.(string)
+	value := ""
+	if entry, ok := s.data[key]; ok {
+		value = entry.value
+	}
 	s.lru.Remove(elem)
 	delete(s.data, key)
+	s.emit(key, "EXPIRE", value)
 }
 
 // makeRoom освобождает место под новый ключ, когда лимит задан и мапа заполнена.

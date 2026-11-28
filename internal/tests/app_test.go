@@ -1,37 +1,38 @@
 package tests
 
 import (
-	"bytes"
+	"bufio"
 	"context"
-	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
+	"fmt"
+	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	values_repository "github.com/vitaly-bogdanov/key_value/internal/features/values/repository/storage"
 	values_service "github.com/vitaly-bogdanov/key_value/internal/features/values/service"
-	values_transport "github.com/vitaly-bogdanov/key_value/internal/features/values/transport/http"
+	values_tcp "github.com/vitaly-bogdanov/key_value/internal/features/values/transport/tcp"
 	"github.com/vitaly-bogdanov/key_value/internal/journal"
 	"github.com/vitaly-bogdanov/key_value/internal/logger"
 	"github.com/vitaly-bogdanov/key_value/internal/metrics"
 	"github.com/vitaly-bogdanov/key_value/internal/protocol"
+	"github.com/vitaly-bogdanov/key_value/internal/pubsub"
 	"github.com/vitaly-bogdanov/key_value/internal/server"
 	"github.com/vitaly-bogdanov/key_value/internal/storage"
 )
 
 type app struct {
-	base    string
+	addr    string
 	dir     string
 	store   *storage.Store
 	journal *journal.Journal
-	http    *httptest.Server
+	cancel  context.CancelFunc
+	done    <-chan error
 	stopped bool
 }
 
-// newApp поднимает httptest-сервер со store, journal и HTTP API для интеграционных тестов.
+// newApp поднимает TCP-сервер со store, journal и текстовым протоколом.
 func newApp(t *testing.T, maxSize int, dir string) *app {
 	t.Helper()
 
@@ -43,6 +44,8 @@ func newApp(t *testing.T, maxSize int, dir string) *app {
 	t.Setenv("JOURNAL_FILE_PATH", filepath.Join(dir, "journal.json"))
 
 	kv := storage.NewStore(maxSize)
+	hub := pubsub.New()
+	kv.Observe(hub.Publish)
 	commandLog := journal.NewJournal()
 	store := metrics.NewMetricsMiddleware(logger.NewLoggerMiddleware(kv))
 	proto := protocol.NewProtocol(store)
@@ -50,18 +53,30 @@ func newApp(t *testing.T, maxSize int, dir string) *app {
 		t.Fatalf("journal restore: %v", err)
 	}
 
-	valuesRepository := values_repository.NewValuesRepository(proto, commandLog)
-	handler := values_transport.NewValuesHttpHandler(values_service.NewValuesService(valuesRepository))
-	httpServer := server.NewServer()
-	httpServer.RegisterRoutes(handler.Router())
-	httpTest := httptest.NewServer(httpServer.Handler())
+	valuesRepository := values_repository.NewValuesRepository(proto, commandLog, hub)
+	session := values_tcp.NewSession(values_service.NewValuesService(valuesRepository), hub)
+	tcpServer := server.NewServer(session.Reply, server.Config{
+		Host:            "127.0.0.1",
+		Port:            "0",
+		ShutdownTimeout: time.Second,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- tcpServer.Run(ctx) }()
+
+	addr := tcpServer.Addr()
+	if addr == "" {
+		t.Fatalf("listen: %v", <-errCh)
+	}
 
 	application := &app{
-		base:    httpTest.URL,
+		addr:    addr,
 		dir:     dir,
 		store:   kv,
 		journal: commandLog,
-		http:    httpTest,
+		cancel:  cancel,
+		done:    errCh,
 	}
 	t.Cleanup(func() { application.stop(t) })
 	return application
@@ -90,7 +105,7 @@ func restoreFromJournal(proto *protocol.Protocol, commandLog *journal.Journal) e
 	return commandLog.Truncate()
 }
 
-// stop закрывает HTTP-сервер, store и journal; повторный вызов безопасен.
+// stop закрывает TCP-сервер, store и journal; повторный вызов безопасен.
 func (a *app) stop(t *testing.T) {
 	t.Helper()
 	if a.stopped {
@@ -98,7 +113,13 @@ func (a *app) stop(t *testing.T) {
 	}
 	a.stopped = true
 
-	a.http.Close()
+	a.cancel()
+	select {
+	case <-a.done:
+	case <-time.After(3 * time.Second):
+		t.Errorf("server did not stop")
+	}
+
 	if err := a.store.Close(); err != nil {
 		t.Errorf("store close: %v", err)
 	} else if err := a.journal.Truncate(); err != nil {
@@ -109,50 +130,59 @@ func (a *app) stop(t *testing.T) {
 	}
 }
 
-type responseBody struct {
-	Key   string `json:"key"`
-	Value any    `json:"value"`
-}
-
-// post шлёт команду на /values и возвращает статус, разобранное тело и сырой ответ.
-func (a *app) post(t *testing.T, op protocol.Operation, key, value string, ttl int) (int, responseBody, string) {
+// command открывает соединение, шлёт одну строку и возвращает строку ответа.
+func (a *app) command(t *testing.T, line string) string {
 	t.Helper()
 
-	payload, err := json.Marshal(map[string]any{
-		"op":    op,
-		"key":   key,
-		"value": value,
-		"ttl":   ttl,
-	})
+	conn, err := net.DialTimeout("tcp", a.addr, 2*time.Second)
 	if err != nil {
-		t.Fatalf("marshal: %v", err)
+		t.Fatalf("dial: %v", err)
 	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base+"/values", bytes.NewReader(payload))
+	if _, err := fmt.Fprintf(conn, "%s\n", line); err != nil {
+		t.Fatalf("write %s: %v", line, err)
+	}
+	reply, err := bufio.NewReader(conn).ReadString('\n')
 	if err != nil {
-		t.Fatalf("request: %v", err)
+		t.Fatalf("read %s: %v", line, err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	return strings.TrimRight(reply, "\r\n")
+}
 
-	resp, err := http.DefaultClient.Do(req)
+type lineClient struct {
+	conn net.Conn
+	r    *bufio.Reader
+}
+
+// dial держит соединение открытым, чтобы читать ответы и сообщения подписки.
+func (a *app) dial(t *testing.T) *lineClient {
+	t.Helper()
+
+	conn, err := net.DialTimeout("tcp", a.addr, 2*time.Second)
 	if err != nil {
-		t.Fatalf("%s: %v", op, err)
+		t.Fatalf("dial: %v", err)
 	}
-	defer resp.Body.Close()
+	t.Cleanup(func() { _ = conn.Close() })
+	return &lineClient{conn: conn, r: bufio.NewReader(conn)}
+}
 
-	raw, err := io.ReadAll(resp.Body)
+func (c *lineClient) request(t *testing.T, line string) string {
+	t.Helper()
+	_ = c.conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := fmt.Fprintf(c.conn, "%s\n", line); err != nil {
+		t.Fatalf("write %s: %v", line, err)
+	}
+	return c.read(t)
+}
+
+func (c *lineClient) read(t *testing.T) string {
+	t.Helper()
+	_ = c.conn.SetDeadline(time.Now().Add(2 * time.Second))
+	reply, err := c.r.ReadString('\n')
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-
-	var decoded responseBody
-	if resp.StatusCode == http.StatusOK {
-		if err := json.Unmarshal(raw, &decoded); err != nil {
-			t.Fatalf("decode %s: %v body %s", op, err, raw)
-		}
-	}
-	return resp.StatusCode, decoded, string(raw)
+	return strings.TrimRight(reply, "\r\n")
 }

@@ -1,89 +1,80 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
-	"net/http"
-	"net/http/httptest"
+	"net"
 	"strings"
 	"testing"
-
-	"github.com/vitaly-bogdanov/key_value/internal/protocol"
 )
 
 func TestRunSetGetKeys(t *testing.T) {
-	var got request
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/values" {
-			t.Errorf("path %s", r.URL.Path)
-		}
-		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
-			t.Errorf("decode: %v", err)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		switch got.Op {
-		case protocol.Set:
-			io.WriteString(w, `{"key":"user","value":"1"}`)
-		case protocol.Get:
-			io.WriteString(w, `{"key":"user","value":"1"}`)
-		case protocol.Incr:
-			io.WriteString(w, `{"key":"user","value":2}`)
-		case protocol.Keys:
-			io.WriteString(w, `{"key":"-","value":["account","user"]}`)
-		case protocol.Exists:
-			io.WriteString(w, `{"key":"user","value":true}`)
+	addr, got := fakeServer(t, func(line string) string {
+		switch line {
+		case "SET user 1 30":
+			return "OK 1"
+		case "GET user":
+			return "OK 1"
+		case "INCR user":
+			return "OK 2"
+		case "EXISTS user":
+			return "OK true"
+		case "KEYS":
+			return "OK account user"
 		default:
-			http.Error(w, "unexpected", http.StatusBadRequest)
+			return "ERR unexpected " + line
 		}
-	}))
-	t.Cleanup(server.Close)
+	})
 
 	var out bytes.Buffer
-	if err := run([]string{"-addr", server.URL, "set", "-ttl", "30", "user", "1"}, &out); err != nil {
+	if err := run([]string{"-addr", addr, "set", "-ttl", "30", "user", "1"}, &out); err != nil {
 		t.Fatalf("set: %v", err)
 	}
-	if got.Op != protocol.Set || got.Key != "user" || got.Value != "1" || got.TTL != 30 {
-		t.Fatalf("set request: %+v", got)
+	if last := <-got; last != "SET user 1 30" {
+		t.Fatalf("set line %s", last)
 	}
 	if out.String() != "1\n" {
 		t.Fatalf("set output %q", out.String())
 	}
 
 	out.Reset()
-	if err := run([]string{"-addr", server.URL, "get", "user"}, &out); err != nil {
+	if err := run([]string{"-addr", addr, "get", "user"}, &out); err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	if got.Op != protocol.Get || got.Key != "user" || got.TTL != 60 {
-		t.Fatalf("get request: %+v", got)
+	if last := <-got; last != "GET user" {
+		t.Fatalf("get line %s", last)
 	}
 	if out.String() != "1\n" {
 		t.Fatalf("get output %q", out.String())
 	}
 
 	out.Reset()
-	if err := run([]string{"-addr", server.URL, "incr", "user"}, &out); err != nil {
+	if err := run([]string{"-addr", addr, "incr", "user"}, &out); err != nil {
 		t.Fatalf("incr: %v", err)
 	}
+	<-got
 	if out.String() != "2\n" {
 		t.Fatalf("incr output %q", out.String())
 	}
 
 	out.Reset()
-	if err := run([]string{"-addr", server.URL, "exists", "user"}, &out); err != nil {
+	if err := run([]string{"-addr", addr, "exists", "user"}, &out); err != nil {
 		t.Fatalf("exists: %v", err)
 	}
+	<-got
 	if out.String() != "true\n" {
 		t.Fatalf("exists output %q", out.String())
 	}
 
 	out.Reset()
-	if err := run([]string{"-addr", server.URL, "keys"}, &out); err != nil {
+	if err := run([]string{"-addr", addr, "keys"}, &out); err != nil {
 		t.Fatalf("keys: %v", err)
 	}
-	if got.Op != protocol.Keys {
-		t.Fatalf("keys request: %+v", got)
+	if last := <-got; last != "KEYS" {
+		t.Fatalf("keys line %s", last)
 	}
 	if out.String() != "account\nuser\n" {
 		t.Fatalf("keys output %q", out.String())
@@ -91,12 +82,12 @@ func TestRunSetGetKeys(t *testing.T) {
 }
 
 func TestRunServerError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "Key Not Found", http.StatusInternalServerError)
-	}))
-	t.Cleanup(server.Close)
+	addr, got := fakeServer(t, func(line string) string {
+		return "ERR Key Not Found"
+	})
 
-	err := run([]string{"-addr", server.URL, "get", "missing"}, io.Discard)
+	err := run([]string{"-addr", addr, "get", "missing"}, io.Discard)
+	<-got
 	if err == nil || !strings.Contains(err.Error(), "Key Not Found") {
 		t.Fatalf("error %v", err)
 	}
@@ -113,4 +104,65 @@ func TestRunUsage(t *testing.T) {
 	if !errors.As(err, &usage) {
 		t.Fatalf("expected usage error, got %v", err)
 	}
+}
+
+func TestRunSubscribePrintsFollowingLines(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		line, _ := bufio.NewReader(conn).ReadString('\n')
+		if strings.TrimRight(line, "\r\n") != "SUBSCRIBE user" {
+			fmt.Fprintf(conn, "ERR bad\n")
+			return
+		}
+		fmt.Fprintf(conn, "OK\nMSG user SET 1\n")
+	}()
+
+	var out bytes.Buffer
+	if err := run([]string{"-addr", ln.Addr().String(), "subscribe", "user"}, &out); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	if out.String() != "OK\nMSG user SET 1\n" {
+		t.Fatalf("output %q", out.String())
+	}
+}
+
+func fakeServer(t *testing.T, reply func(line string) string) (string, <-chan string) {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	got := make(chan string, 8)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				line, err := bufio.NewReader(conn).ReadString('\n')
+				if err != nil {
+					return
+				}
+				line = strings.TrimRight(line, "\r\n")
+				got <- line
+				fmt.Fprintf(conn, "%s\n", reply(line))
+			}()
+		}
+	}()
+	return ln.Addr().String(), got
 }

@@ -1,90 +1,67 @@
 package tests
 
 import (
-	"net/http"
 	"testing"
 	"time"
-
-	"github.com/vitaly-bogdanov/key_value/internal/protocol"
 )
 
 func TestValuesCommands(t *testing.T) {
 	application := newApp(t, 1000, "")
 
-	status, body, raw := application.post(t, protocol.Set, "user", "1", 60)
-	if status != http.StatusOK || body.Value != "1" {
-		t.Fatalf("SET %d %s", status, raw)
+	if raw := application.command(t, "SET user 1 60"); raw != "OK 1" {
+		t.Fatalf("SET %s", raw)
 	}
-
-	status, body, raw = application.post(t, protocol.Get, "user", "1", 60)
-	if status != http.StatusOK || body.Value != "1" {
-		t.Fatalf("GET %d %s", status, raw)
+	if raw := application.command(t, "GET user"); raw != "OK 1" {
+		t.Fatalf("GET %s", raw)
 	}
-
-	status, body, raw = application.post(t, protocol.Exists, "user", "1", 60)
-	if status != http.StatusOK || body.Value != true {
-		t.Fatalf("EXISTS %d %s", status, raw)
+	if raw := application.command(t, "EXISTS user"); raw != "OK true" {
+		t.Fatalf("EXISTS %s", raw)
 	}
-
-	status, body, raw = application.post(t, protocol.Incr, "user", "1", 60)
-	if status != http.StatusOK || body.Value != float64(2) {
-		t.Fatalf("INCR %d %s", status, raw)
+	if raw := application.command(t, "INCR user"); raw != "OK 2" {
+		t.Fatalf("INCR %s", raw)
 	}
-
-	status, body, raw = application.post(t, protocol.Decr, "user", "1", 60)
-	if status != http.StatusOK || body.Value != float64(1) {
-		t.Fatalf("DECR %d %s", status, raw)
+	if raw := application.command(t, "DECR user"); raw != "OK 1" {
+		t.Fatalf("DECR %s", raw)
 	}
-
-	status, body, raw = application.post(t, protocol.Keys, "user", "1", 60)
-	keys, _ := body.Value.([]any)
-	if status != http.StatusOK || len(keys) != 1 || keys[0] != "user" {
-		t.Fatalf("KEYS %d %s", status, raw)
+	if raw := application.command(t, "KEYS"); raw != "OK user" {
+		t.Fatalf("KEYS %s", raw)
 	}
-
-	status, body, raw = application.post(t, protocol.Rename, "user", "account", 60)
-	if status != http.StatusOK || body.Key != "user" || body.Value != "1" {
-		t.Fatalf("RENAME %d %s", status, raw)
+	if raw := application.command(t, "RENAME user account"); raw != "OK 1" {
+		t.Fatalf("RENAME %s", raw)
 	}
-
-	status, body, raw = application.post(t, protocol.Get, "account", "1", 60)
-	if status != http.StatusOK || body.Value != "1" {
-		t.Fatalf("GET renamed %d %s", status, raw)
+	if raw := application.command(t, "GET account"); raw != "OK 1" {
+		t.Fatalf("GET renamed %s", raw)
 	}
-
-	status, _, raw = application.post(t, protocol.Get, "user", "1", 60)
-	if status != http.StatusNotFound {
-		t.Fatalf("GET old key %d %s", status, raw)
+	if raw := application.command(t, "GET user"); raw != "ERR Key Not Found" {
+		t.Fatalf("GET old key %s", raw)
 	}
-
-	status, body, raw = application.post(t, protocol.Delete, "account", "1", 60)
-	if status != http.StatusOK || body.Value != "1" {
-		t.Fatalf("DELETE %d %s", status, raw)
+	if raw := application.command(t, "DELETE account"); raw != "OK 1" {
+		t.Fatalf("DELETE %s", raw)
 	}
-
-	status, body, raw = application.post(t, protocol.Exists, "account", "1", 60)
-	if status != http.StatusOK || body.Value != false {
-		t.Fatalf("EXISTS after delete %d %s", status, raw)
+	if raw := application.command(t, "EXISTS account"); raw != "OK false" {
+		t.Fatalf("EXISTS after delete %s", raw)
 	}
 
 	cmds, err := application.journal.Load()
 	if err != nil {
 		t.Fatalf("journal: %v", err)
 	}
-	got := make([]string, 0, len(cmds))
-	for _, cmd := range cmds {
-		got = append(got, cmd.Op)
-		if cmd.TTL != 60*time.Second {
-			t.Fatalf("journal ttl: %+v", cmd)
-		}
+	want := []struct {
+		op  string
+		ttl time.Duration
+	}{
+		{"SET", 60 * time.Second},
+		{"INCR", 0},
+		{"DECR", 0},
+		{"RENAME", 0},
+		{"DELETE", 0},
 	}
-	want := []string{"SET", "INCR", "DECR", "RENAME", "DELETE"}
-	if len(got) != len(want) {
-		t.Fatalf("journal ops %v", got)
+	if len(cmds) != len(want) {
+		t.Fatalf("journal ops %+v", cmds)
 	}
 	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("journal ops %v", got)
+		if cmds[i].Op != want[i].op || cmds[i].TTL != want[i].ttl {
+			t.Fatalf("journal command %+v", cmds[i])
 		}
 	}
 }
